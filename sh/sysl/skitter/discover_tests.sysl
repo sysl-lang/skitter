@@ -16,7 +16,7 @@ import sysl.slices.as_ptr
 // `GetArrayLength` and `GetByteArrayRegion` do with a real one.
 private struct FakeArray
     len: i32
-    at: *u8
+    at: *const u8
 
 private fake_length(env: *u8, array: *u8) -> i32
     val a: *FakeArray = ptr_cast(array)
@@ -53,7 +53,7 @@ private fake_env() -> &FakeEnv
 private env_of(e: &FakeEnv) -> *u8 = ptr_cast(&e.functions)
 
 private text_through(e: &FakeEnv, bytes: []const u8) -> string
-    val a: &FakeArray = FakeArray(i32(bytes.len), ptr_cast(as_ptr(bytes)))
+    val a: &FakeArray = FakeArray(i32(bytes.len), as_ptr(bytes))
 
     jni_text(env_of(e), ptr_cast(&*a))
 
@@ -90,7 +90,7 @@ private bytes_that_are_not_utf8_are_replaced()
 private a_null_or_empty_array_is_the_empty_string()
     val e = fake_env()
     val nothing: [1]u8 = [0]
-    val empty: &FakeArray = FakeArray(0, ptr_cast(as_ptr(nothing)))
+    val empty: &FakeArray = FakeArray(0, as_ptr(nothing))
 
     assert_eq(jni_text(env_of(e), null), "")
     assert_eq(jni_text(env_of(e), ptr_cast(&*empty)), "")
@@ -145,8 +145,8 @@ private the_table_follows_what_the_activity_reports()
     val e = fake_env()
     val name = "Ed’s 🍎"
     val host = "192.168.1.40"
-    val n: &FakeArray = FakeArray(i32(name.len), ptr_cast(as_ptr(name.bytes)))
-    val h: &FakeArray = FakeArray(i32(host.len), ptr_cast(as_ptr(host.bytes)))
+    val n: &FakeArray = FakeArray(i32(name.len), as_ptr(name.bytes))
+    val h: &FakeArray = FakeArray(i32(host.len), as_ptr(host.bytes))
 
     service_found_jni(env_of(e), null, ptr_cast(&*n), ptr_cast(&*h), 7177)
     now = services()

@@ -42,7 +42,7 @@ private const PRIORITY_ERROR: i32 = 6
 #if android
 // `liblog`'s one-shot write: a priority, a tag and a message, both NUL-terminated.
 @needs(os)
-private extern "__android_log_write" c_log_write(prio: i32, tag: *u8, text: *u8) -> i32
+private extern "__android_log_write" c_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32
 #endif
 
 // The logcat priority a record at `l` is written at. Android has `VERBOSE` below `DEBUG` and
