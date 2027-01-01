@@ -6,12 +6,12 @@
 // shell anywhere in it.
 package {
   name    = "skitter-cli"
-  version = "0.2.5"
+  version = "0.2.6"
 
   // `__VERSION__` arrived in 0.0.160, and `--version` reads it so this file is the one place the
-  // version lives. `sysl.process` arrived in 0.0.78. `sysl.args.options` arrived in 0.20.0, the release this is
-  // built on.
-  sysl = "0.20.0"
+  // version lives. `sysl.process` arrived in 0.0.78. `sysl.args.options` arrived in 0.20.0.
+  // 0.27.0 is the release this is built and tested on.
+  sysl = "0.27.0"
 }
 
 // Nothing. Everything this needs is in the standard library, which is worth saying out loud: the

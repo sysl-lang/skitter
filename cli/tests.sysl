@@ -1,16 +1,18 @@
 @tests
 
-import sysl.fs.{read_text, write_text, make_temp_dir, remove_dir_all}
+import sysl.fs.{write_text, make_temp_dir, remove_dir_all}
+import sysl.raw.str_cast
 import sysl.text.Search
 
 // `--version` prints `__VERSION__`, so what must hold is that it names the manifest's own version:
-// the one place the number lives.
+// the one place the number lives. The manifest is embedded rather than opened, because `embed` reads
+// beside this file wherever the suite was started, the workspace's root included.
 
 @test("__VERSION__ is the version sysl.hocon declares")
 version_is_the_manifests()
-    read_text("sysl.hocon") match
-        Ok(manifest) -> assert(manifest.contains("version = \"" + __VERSION__ + "\""))
-        Err(_) -> assert(false)
+    val manifest = str_cast(embed("sysl.hocon"))
+
+    assert(manifest.contains("version = \"" + __VERSION__ + "\""))
 
 // ## The release key
 

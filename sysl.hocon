@@ -1,0 +1,17 @@
+// Skitter — sysl applications on Android. This repository is a workspace: the root compiles nothing
+// of its own and carries no `package` block. The members are:
+//
+// - **`framework/`**, the package `skitter` (module `sh.sysl.skitter`): what an Android application
+//   links, and takes as
+//
+//       skitter { git = "github.com/sysl-lang/skitter", version = "0.5.0", member = "skitter" }
+//
+// - **`cli/`**, the program `skitter-cli`: the `skitter` command, which writes an Android project and
+//   then drives it. It uses nothing of the framework's, so neither brings the other with it.
+//
+// Each member is released by a tag of its own, `skitter/v0.5.0` and `skitter-cli/v0.2.6`. The plain
+// `v0.4.1` tag and those before it are the framework's, from when it was the repository's root.
+//
+//     sysl test .
+
+workspace = ["framework", "cli"]

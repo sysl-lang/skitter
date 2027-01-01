@@ -96,13 +96,17 @@ this program's own environment is untouched.
 ## What it needs
 
 `git`, `curl` and `tar` for `init`; the Android SDK with the **NDK** and **CMake**, plus `sbt`, to
-build. And a **sysl 0.0.78 or newer** to compile this program itself.
+build. And **sysl 0.27.0** to compile this program itself.
 
 ## Building it
 
+From this directory, or with `sysl build -p skitter-cli` from the repository's root:
+
 ```
-sysl build .
+sysl build . -o skitter
 ```
+
+Put the `skitter` it writes somewhere on your `PATH`.
 
 ## Licence
 

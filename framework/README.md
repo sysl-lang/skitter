@@ -4,16 +4,16 @@
 
 ```
 dependencies {
-  skitter { git = "github.com/sysl-lang/skitter", version = "0.4.1" }
+  skitter { git = "github.com/sysl-lang/skitter", version = "0.5.0", member = "skitter" }
 }
 ```
 
-Naming this one reaches SDL3 through it, because imports are transitive. It needs **sysl 0.6.0**.
+Naming this one reaches SDL3 through it, because imports are transitive. It needs **sysl 0.27.0**.
 
-**If you are starting a project, you do not start here.** Clone
-[`sysl-lang/skitter-app`](https://github.com/sysl-lang/skitter-app), change two lines, and write your
-program — it names this package for you. This repository is the framework that makes that possible,
-and it is worth reading only if you want to know how.
+**If you are starting a project, you do not start here.** Run
+[`skitter init`](../cli), and write your program — the project it writes names this package for you.
+This directory is the framework that makes that possible, and it is worth reading only if you want to
+know how.
 
 ## What is here, and what is not
 
