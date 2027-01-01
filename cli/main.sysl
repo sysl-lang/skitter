@@ -1,0 +1,658 @@
+// `skitter` — starting an Android project written in sysl, and driving it afterwards.
+//
+// **There is no shell in this program.** Every child is started by name with its arguments as a
+// list, so nothing here quotes anything and a path with a space in it is a path. That is
+// `sysl.process`'s doing and it is the reason this could be written in sysl at all: before it, a
+// tool that had to drive git, curl, tar, Gradle and adb could not be a sysl program.
+//
+// ## What it is for
+//
+// Two jobs that look unrelated and are not. `init` writes a project; everything else drives one. The
+// second is what the first exists to make possible, and both are here because the alternative was a
+// page of instructions telling somebody to export two variables and remember a component name.
+
+import sysl.args.{options, long_option, parse_or_exit, Parsed}
+import sysl.process.{run, capture, Var, Status, Output}
+import sysl.fs.{read_text, write_text, exists, is_dir, make_dir, remove_file,
+                remove_dir, rename, entries, make_dir_all, set_permissions}
+import sysl.path.parent
+import sysl.posix.rand.entropy_from_os
+import sysl.encoding.hex_string
+import sysl.env.get
+import sysl.text.{split, join, parse_int, Search}
+import sysl.buf.{Buf, buf}
+
+// Where a new project is copied from, and at which tag. **Pinned rather than tracking a branch**: a
+// tool that scaffolded from whatever `dev` happened to hold would produce a different project on
+// Tuesday than on Monday, and neither would be reproducible from the version that made it.
+const TEMPLATE: string = "https://github.com/sysl-lang/skitter-app/archive/refs/tags/"
+const TEMPLATE_TAG: string = "v0.4.7"
+
+// Skitter's activity, which is the same class in every project. That is what makes it possible to
+// work out the component name to launch from the application id alone.
+const ACTIVITY: string = "sh.sysl.skitter.SkitterActivity"
+
+// The two lines that are a project's own.
+const ID_KEY: string = "skitter.applicationId"
+const NAME_KEY: string = "skitter.appName"
+
+// ## Saying what went wrong
+
+private die(message: string)
+    eprints("skitter: " + message + "\n")
+    exit(1)
+
+// A child run for its effect, where anything but a clean exit ends the program. The message names
+// what was being attempted rather than repeating the command, because the child has already printed
+// whatever it had to say on the way past.
+private must(what: string, program: string, args: []const string, dir: string = "",
+             env: []const Var = [])
+    run(program, args, dir, env) match
+        Err(e) -> die(what + ": " + program + ": " + e.message())
+
+        Ok(s) ->
+            if !s.ok() then die(what + ": " + program + " " + s"${s}")
+end must
+
+// ## Finding the toolchain
+//
+// **Two environment problems solved rather than documented**, because both report themselves as
+// something else: a JDK newer than 25 fails inside Gradle with a stack trace that never mentions a
+// version, and a missing Android SDK surfaces as a CMake toolchain error.
+
+// The major version a JDK announces, or `None` where the path is not one.
+//
+// `--version` rather than `-version`, and the difference matters here: the old spelling writes to
+// standard error, which `capture` deliberately does not collect. The two-dash form has written to
+// standard output since JDK 9 and every JDK this could accept is newer than that.
+private jdk_major(home: string) -> Option[int]
+    val out = capture(home + "/bin/java", ["--version"]) match
+        Ok(o) -> o
+        Err(_) -> return None
+
+    if !out.status.ok() then return None
+
+    val words = split(split(out.text, "\n")[0], " ")
+
+    if words.len < 2 then return None
+
+    parse_int(split(words[1], ".")[0]) match
+        Ok(n) -> Some(n)
+        Err(_) -> None
+end jdk_major
+
+// Gradle runs on 17 through 25 and on nothing else, which is a fact about Gradle rather than about
+// this project.
+private usable_jdk(home: string) -> bool =
+    jdk_major(home) match
+        Some(n) -> n >= 17 && n <= 25
+        None -> false
+
+// A JDK Gradle will actually start under, or the empty string to leave the environment alone.
+//
+// **Whatever is already set wins if it works**, so somebody who has arranged their own toolchain is
+// not overridden. Only when it is absent or out of range does this go looking.
+private find_jdk() -> string
+    val declared = get("JAVA_HOME").unwrap_or("")
+
+    if declared != "" && usable_jdk(declared) then return declared
+
+    // macOS keeps its JDKs somewhere only this program knows about, and answers which is which.
+    if exists("/usr/libexec/java_home")
+        for v in [25, 24, 23, 22, 21, 20, 19, 18, 17]
+            capture("/usr/libexec/java_home", ["-v", s"${v}"]) match
+                Ok(o) ->
+                    if o.status.ok()
+                        val home = o.text.trim()
+
+                        if usable_jdk(home) then return home
+
+                Err(_) -> ()
+
+    // Nothing found. Better to say nothing than to set `JAVA_HOME` to something that will not work:
+    // an unset variable lets Gradle use whatever `java` is on the path, which may well be right.
+    ""
+end find_jdk
+
+private find_sdk() -> string
+    val declared = get("ANDROID_HOME").unwrap_or(get("ANDROID_SDK_ROOT").unwrap_or(""))
+
+    if declared != "" then return declared
+
+    val home = get("HOME").unwrap_or("")
+
+    for c in [home + "/Library/Android/sdk", home + "/Android/Sdk"]
+        if is_dir(c) then return c
+
+    ""
+end find_sdk
+
+// What every child of this program is given: a JDK it can run under and an SDK it can find. Both are
+// left out where this program could not work one out, so a child sees exactly what this one does.
+private tooling() -> []const Var
+    val vs: Buf[Var] = buf()
+    val jdk = find_jdk()
+    val sdk = find_sdk()
+
+    if jdk != "" then vs.push(Var("JAVA_HOME", jdk))
+    if sdk != "" then vs.push(Var("ANDROID_HOME", sdk))
+
+    vs.view()
+end tooling
+
+private adb() -> string
+    val sdk = find_sdk()
+
+    if sdk == "" then die("no Android SDK — set ANDROID_HOME")
+
+    sdk + "/platform-tools/adb"
+
+// ## Reading the project
+//
+// The two names live in `gradle.properties` and nowhere else, which is what makes them readable at
+// all: there is one file to look in and one spelling to look for.
+
+private property(key: string) -> string
+    val text = read_text("gradle.properties") match
+        Ok(t) -> t
+        Err(_) -> die_str("this is not a Skitter project — there is no gradle.properties here")
+
+    value_of(text, key)
+
+/** The value `key=` sets in a properties file's text, or `""` where no line sets it. The signing
+ * file is read the same way, being the same format.
+ */
+value_of(text: string, key: string) -> string
+    for line in split(text, "\n")
+        val l = line.trim()
+
+        if l.starts_with(key + "=")
+            // Split on every `=` and rejoin all but the first field, so a value with one in it
+            // survives -- an application's name is somebody's text and may hold anything.
+            val fields = split(l, "=")
+
+            return join(fields[1..], "=").trim()
+
+    ""
+end value_of
+
+// `die` that the compiler can see never returns a value, so it can stand in an expression.
+private die_str(message: string) -> string
+    die(message)
+    ""
+
+private application_id() -> string
+    val id = property(ID_KEY)
+
+    if id == "" then die("no " + ID_KEY + " in gradle.properties")
+
+    id
+
+// ## The daily loop
+
+// **SDL3's Android release, which no Skitter project carries.** It is tens of megabytes of binaries
+// built against an NDK and an API level somebody else chose, so the template ships a script that
+// downloads it and a `.gitignore` line that keeps it out. Without this, a first build fails inside
+// Gradle on a message about `app/libs` that is perfectly clear and still makes somebody go and read
+// a README to find out which script to run.
+private have_aar() -> bool
+    entries("app/libs") match
+        Ok(names) ->
+            for n in names.view()
+                if n.ends_with(".aar") then return true
+
+            false
+
+        Err(_) -> false
+end have_aar
+
+private need_aar()
+    if have_aar() then return
+
+    prints("skitter: fetching SDL3's Android release, which happens once\n")
+    must("fetching SDL3", "./fetch-sdl3.sh", [])
+
+private gradle(tasks: []const string)
+    if !exists("gradlew") then die("no gradlew here — run this from a Skitter project")
+
+    need_aar()
+    must("building", "./gradlew", tasks, "", tooling())
+
+private apk() -> string = "app/build/outputs/apk/debug/app-debug.apk"
+
+private require_device()
+    val out = capture(adb(), ["devices"]) match
+        Ok(o) -> o
+        Err(e) -> die_out("adb: " + e.message())
+
+    var seen = false
+
+    // The first line is a header; a device shows as a serial and the word `device`, where one still
+    // booting shows `offline` and one that needs a fingerprint shows `unauthorized`.
+    for line in split(out.text, "\n")
+        if line.contains("\tdevice") then seen = true
+
+    if !seen
+        die("no device or emulator is attached — start one, or check 'adb devices'")
+end require_device
+
+// `die` never returns, so this exists only to give the function a value of the right type. The
+// `None` is `Output.err`, which sysl 0.0.88 added: not collected, as against collected and empty.
+private die_out(message: string) -> Output
+    die(message)
+    Output(Status.Exited(1), "", None)
+
+private install()
+    if !exists(apk()) then die("nothing built yet — try 'skitter build'")
+
+    require_device()
+    must("installing", adb(), ["install", "-r", apk()])
+
+// What this program's own output is filtered to. `SDL/APP` is where a sysl `print` lands on Android,
+// since SDL redirects the standard streams into the log; `skitter` is the activity's own tag.
+private log_spec() -> []string =
+    ["logcat", "-s", "SDL/APP:V", "SDL:W", "skitter:V", "AndroidRuntime:E", "DEBUG:E"]
+
+private follow_log()
+    require_device()
+    must("following the log", adb(), log_spec())
+
+private launch()
+    val component = application_id() + "/" + ACTIVITY
+
+    // Cleared before launching, so that what follows is this run rather than the last one.
+    must("clearing the log", adb(), ["logcat", "-c"])
+    must("starting", adb(), ["shell", "am", "start", "-n", component])
+
+    prints("\n── " + application_id() + " ── ^C to stop following the log ──\n\n")
+    follow_log()
+end launch
+
+// ## Shipping
+//
+// **`release` builds the APK and the bundle together**, because they are the same release: the APK
+// is what you install by hand to check it, the bundle is what Play takes, and both come out of one
+// native build — so asking for them separately would only be a second command to forget before an
+// upload. Packaging the second costs seconds.
+
+/** The file a release key is described in: `named` where it is set, and otherwise
+ * `~/.android/sysl-signing.properties`. The template's Gradle build makes the same choice from the
+ * same variable, `SYSL_SIGNING_PROPERTIES`, so the key `keygen` writes is the key a build reads.
+ */
+signing_file(named: string, home: string) -> string =
+    if named != "" then named else home + "/.android/sysl-signing.properties"
+
+private signing_file_here() -> string =
+    signing_file(get("SYSL_SIGNING_PROPERTIES").unwrap_or(""), get("HOME").unwrap_or(""))
+
+/** The keystore `keygen` makes, beside the file that describes it, so one directory is the whole
+ * key and one backup keeps it.
+ */
+keystore_for(props: string) -> string =
+    parent(props) match
+        Some(dir) -> dir + "/sysl-release.jks"
+        None -> "sysl-release.jks"
+
+/** Why `keygen` will not make a key, or `None` where it may.
+ *
+ * **It never replaces one.** Play ties a listing to its upload key, so a key written over is an app
+ * that can no longer be updated — and a keystore with no properties file is somebody's key whose
+ * description was lost, which is no less a key.
+ */
+keygen_refusal(props: string, store: string) -> Option[string]
+    if exists(props)
+        return Some(props + " already exists, so there is a key already — this will not replace it. " +
+                    "Set SYSL_SIGNING_PROPERTIES to make a second one somewhere else")
+
+    if exists(store)
+        return Some(store + " already exists, and it may be the only copy of a key — this will not " +
+                    "replace it")
+
+    None
+end keygen_refusal
+
+private keygen()
+    val props = signing_file_here()
+    val store = keystore_for(props)
+
+    keygen_refusal(props, store) match
+        Some(why) -> die(why)
+        None -> ()
+
+    val jdk = find_jdk()
+
+    if jdk == "" then die("no JDK found, and keytool comes with one — set JAVA_HOME")
+
+    parent(props) match
+        Some(dir) ->
+            make_dir_all(dir) match
+                Err(e) -> die("could not make " + dir + ": " + e.message())
+                Ok(_) -> ()
+
+        None -> ()
+
+    // **A password nobody chose and nobody types.** The properties file holds it in the clear
+    // whatever it is, so a memorable one buys nothing but guessability; 24 bytes of the kernel's
+    // entropy, as hex, is a password that cannot be guessed and survives any properties parser.
+    var noise: [24]u8 = [0; 24]
+
+    if !entropy_from_os(noise[..]) then die("the system would not supply the randomness a password needs")
+
+    val password = hex_string(noise[..])
+    val user = get("USER").unwrap_or("skitter")
+
+    // Handed to keytool through its environment rather than its arguments, which any `ps` can read.
+    must("making the key", jdk + "/bin/keytool",
+         ["-genkeypair", "-keystore", store, "-storetype", "PKCS12", "-alias", "upload",
+          "-keyalg", "RSA", "-keysize", "4096", "-validity", "10000", "-dname", "CN=" + user,
+          "-storepass:env", "SKITTER_KEY_PASSWORD", "-keypass:env", "SKITTER_KEY_PASSWORD"],
+         "", [Var("SKITTER_KEY_PASSWORD", password)])
+
+    val body = "SYSL_KEYSTORE=" + store + "\nSYSL_KEYSTORE_PASSWORD=" + password + "\nSYSL_KEY_ALIAS=upload\n"
+
+    write_text(props, body) match
+        Err(e) -> die("the key is made, but " + props + " could not be written: " + e.message())
+        Ok(_) -> ()
+
+    _ = set_permissions(props, 0o600)
+    _ = set_permissions(store, 0o600)
+
+    prints("skitter: a release key is in " + store + ",\n")
+    prints("         described by " + props + ".\n\n")
+    prints("Back BOTH up somewhere that is not this machine. Play ties your listing to this key: lose it\n")
+    prints("and you can no longer publish updates to the app. Keep it private, too: whoever has it can\n")
+    prints("sign as you.\n")
+end keygen
+
+/** A field of AGP's `output-metadata.json` — a string's contents or a number's digits — or `""`
+ * where it has none. The file is flat enough that a field is found by its name.
+ */
+metadata_field(json: string, key: string) -> string
+    val at = json.index_of("\"" + key + "\"") match
+        Some(i) -> i + key.len + 2
+        None -> return ""
+
+    val rest = json[at..<json.len]
+
+    val colon = rest.index_of_byte(u8(':')) match
+        Some(i) -> i + 1
+        None -> return ""
+
+    val value = rest[colon..<rest.len].trim_start()
+
+    if value.starts_with("\"")
+        return value.index_of_byte_from(u8('"'), 1) match
+            Some(close) -> value[1..<close]
+            None -> ""
+
+    var end: usize = 0
+
+    while end < value.len && value.bytes[end] != u8(',') && value.bytes[end] != u8('\n') && value.bytes[end] != u8('}')
+        end += 1
+
+    value[0..<end].trim()
+end metadata_field
+
+private release()
+    gradle(["assembleRelease", "bundleRelease"])
+
+    // **What was built is read from what AGP wrote about it**, rather than worked out again here:
+    // the version and its code come from `program/sysl.hocon` through the Gradle build, and the
+    // APK's name is how AGP says whether it signed it.
+    val dir = "app/build/outputs/apk/release"
+
+    val meta = read_text(dir + "/output-metadata.json") match
+        Ok(t) -> t
+        Err(_) -> die_str("the build finished but left no " + dir + "/output-metadata.json")
+
+    val apk_file = metadata_field(meta, "outputFile")
+    val signed = !apk_file.contains("unsigned")
+
+    prints("\nskitter: release " + metadata_field(meta, "versionName") +
+           ", versionCode " + metadata_field(meta, "versionCode") + "\n\n")
+    prints("    APK     " + dir + "/" + apk_file + "    to install by hand\n")
+    prints("    bundle  app/build/outputs/bundle/release/app-release.aab    to upload to Play\n\n")
+
+    if signed
+        val props = signing_file_here()
+        val text = read_text(props).unwrap_or("")
+
+        prints("Both are signed with " + value_of(text, "SYSL_KEYSTORE") + ".\n")
+    else
+        prints("Both are UNSIGNED: Play will refuse the bundle and Android the APK. 'skitter keygen'\n")
+        prints("makes a key, once.\n")
+end release
+
+// ## Throwing the build output away
+
+/** A directory and everything under it, depth-first.
+ *
+ * **Not in `sysl.fs`, on purpose** — that module's own tests say a tree removal is a thing to design
+ * rather than a thing to need, because it has to answer for symlinks, for a directory it cannot
+ * descend into, and for how far it should go. This one answers those narrowly and says so: it is
+ * pointed at two paths whose shape this program knows, both of them build output, and it gives up
+ * quietly on anything it cannot read rather than trying harder.
+ *
+ * **`is_dir` follows a symlink, so a link to a directory would be descended into.** Nothing puts one
+ * in the two trees below, and `remove_file` unlinks rather than following — but that is the edge a
+ * general version would have to answer and this one does not.
+ */
+private remove_tree(path: string)
+    if !is_dir(path) then return
+
+    entries(path) match
+        Ok(names) ->
+            for name in names.view()
+                val child = path + "/" + name
+
+                if is_dir(child) then remove_tree(child) else _ = remove_file(child)
+
+        Err(_) -> return
+
+    _ = remove_dir(path)
+end remove_tree
+
+/** What `sysl build-c` leaves beside a program: the archive CMake links and its C header. */
+private remove_artifacts(dir: string)
+    entries(dir) match
+        Ok(names) ->
+            for name in names.view()
+                if name.ends_with(".a") || name.ends_with(".a.h")
+                    _ = remove_file(dir + "/" + name)
+
+        Err(_) -> ()
+end remove_artifacts
+
+/** Everything a build wrote, whether or not Gradle is in a state to help.
+ *
+ * **`gradlew clean` is best effort and deliberately not fatal.** It is the command somebody reaches
+ * for when the build is already broken, and one that refuses *because* things are broken is useless
+ * exactly when it is wanted — a daemon holding a lock, a half-written output directory, a CMake
+ * cache pointing at an NDK that is no longer there. Whatever it manages is a bonus; the removals
+ * below are what actually gets the tree back to nothing.
+ */
+private clean()
+    if exists("gradlew") then _ = run("./gradlew", ["clean"], "", tooling())
+
+    remove_tree("app/.cxx")
+    remove_tree("app/build")
+    remove_tree("activity/target")
+    remove_artifacts("program")
+
+    // The AAR is kept: it is tens of megabytes, it is the same bytes every time, and re-downloading
+    // it is the slowest part of the next build. `rm -rf app/libs` is there for anyone who disagrees.
+    prints("skitter: cleaned — the SDL3 AAR in app/libs is kept\n")
+end clean
+
+// ## Starting a project
+
+// The template, fetched and unpacked. **A tarball rather than a clone**, so that a new project has
+// no git history but its own — a clone would arrive carrying somebody else's commits and a remote
+// pointing at the template, which is the thing everybody has to remember to undo.
+private fetch_template(dir: string)
+    val tmp = "/tmp/skitter-template-" + TEMPLATE_TAG + ".tar.gz"
+    val url = TEMPLATE + TEMPLATE_TAG + ".tar.gz"
+
+    // **Downloaded beside its final name and moved into place**, so that a partial file can never be
+    // mistaken for a cached one. `curl` interrupted halfway leaves what it had written, and a plain
+    // `-o tmp` would make every later `init` skip the download and fail at `tar` instead — with a
+    // message about the archive rather than about the download that did not finish.
+    if !exists(tmp)
+        val part = tmp + ".part"
+
+        must("downloading the template", "curl", ["-fsSL", "-o", part, url])
+
+        rename(part, tmp) match
+            Err(e) -> die("could not put the template where it belongs: " + e.message())
+            Ok(_) -> ()
+
+    make_dir(dir) match
+        Err(e) -> die("could not make " + dir + ": " + e.message())
+        Ok(_) -> ()
+
+    // `--strip-components=1` because the archive is rooted at `skitter-app-<version>/`, which is
+    // GitHub's name for it rather than anything the project should be called.
+    must("unpacking the template", "tar", ["xzf", tmp, "-C", dir, "--strip-components=1"])
+end fetch_template
+
+// The two lines rewritten in place, and every other line left exactly as it was — comments included,
+// since `gradle.properties` explains itself to whoever opens it next.
+private write_names(dir: string, id: string, name: string)
+    val path = dir + "/gradle.properties"
+
+    val text = read_text(path) match
+        Ok(t) -> t
+        Err(e) -> die_str("the template has no gradle.properties: " + e.message())
+
+    val out: Buf[string] = buf()
+
+    for line in split(text, "\n")
+        if line.starts_with(ID_KEY + "=")
+            out.push(ID_KEY + "=" + id)
+        elif line.starts_with(NAME_KEY + "=")
+            out.push(NAME_KEY + "=" + name)
+        else
+            out.push(line)
+
+    write_text(path, join(out.view(), "\n")) match
+        Err(e) -> die("could not write " + path + ": " + e.message())
+        Ok(_) -> ()
+end write_names
+
+// What the template says about itself is about Skitter; what a new project's README should say is
+// about the project. Replacing it is the difference between a scaffold and a fork.
+private write_readme(dir: string, name: string)
+    val body = s"""
+    # ${name}
+
+    An Android application written in sysl, started from
+    [Skitter](https://github.com/sysl-lang/skitter).
+
+    ```
+    skitter run
+    ```
+
+    builds it, installs it, launches it and follows the log.
+
+    `program/main.sysl` is your program. The two names this project is known by are in
+    `gradle.properties`, and nothing else in the repository is named for it.
+    """
+
+    write_text(dir + "/README.md", body) match
+        Err(e) -> die("could not write the README: " + e.message())
+        Ok(_) -> ()
+
+    // The template's screenshot is of the template's demo, so it goes with the template's README.
+    _ = remove_file(dir + "/shot.png")
+end write_readme
+
+private git_init(dir: string)
+    // A project that is not a repository is still a project, so a machine without git gets a warning
+    // rather than a failure — everything above this point has already succeeded.
+    run("git", ["init", "-q"], dir) match
+        Err(_) ->
+            prints("skitter: no git here, so the project is not a repository yet\n")
+            return
+
+        Ok(s) -> if !s.ok() then return
+
+    _ = run("git", ["add", "-A"], dir)
+    _ = run("git", ["commit", "-q", "-m", "A Skitter application"], dir)
+end git_init
+
+private init(dir: string, id: string, name: string)
+    if dir == "" then die("say what to call the project: skitter init <directory>")
+
+    if exists(dir) then die(dir + " already exists")
+
+    if !id.contains(".") then die("an application id needs a dot in it, like com.example." + dir)
+
+    fetch_template(dir)
+    write_names(dir, id, name)
+    write_readme(dir, name)
+    git_init(dir)
+
+    prints("\n" + name + " is ready in " + dir + "\n\n")
+    prints("    cd " + dir + "\n")
+    prints("    skitter run\n\n")
+    prints("Your program is " + dir + "/program/main.sysl.\n")
+end init
+
+// ## The command line
+
+private usage() -> string =
+    """
+    skitter — an Android application written in sysl
+
+        skitter init <dir> [--id <application-id>] [--name <app-name>]
+        skitter build      the debug APK
+        skitter run        build, install, launch, follow the log
+        skitter install    install what was last built
+        skitter log        follow a running application's output
+        skitter release    the release APK and the Play bundle, signed if you have a key
+        skitter keygen     make the release key, once
+        skitter clean      Gradle's output and sbt's
+    """
+
+main(args: []string)
+    val id_opt = long_option("id", "application-id", "the id Android knows the app by")
+    val name_opt = long_option("name", "app-name", "what appears under the icon")
+
+    val spec = options("skitter", [id_opt, name_opt],
+                       about = "an Android application written in sysl",
+                       version = __VERSION__,
+                       operands = "<command> [<directory>]")
+
+    val p = parse_or_exit(spec, args)
+
+    if p.positionals.len == 0
+        prints(usage())
+        exit(2)
+
+    val command = p.positionals[0]
+    val operand = if p.positionals.len > 1 then p.positionals[1] else ""
+
+    command match
+        "init" ->
+            val name = p.value_or(name_opt, operand)
+
+            init(operand, p.value_or(id_opt, "com.example." + operand), name)
+
+        "build" -> gradle(["assembleDebug"])
+        "release" -> release()
+        "keygen" -> keygen()
+        "install" -> install()
+        "log" -> follow_log()
+
+        "run" ->
+            gradle(["assembleDebug"])
+            install()
+            launch()
+
+        "clean" -> clean()
+
+        _ ->
+            eprints("skitter: no such command: " + command + "\n\n")
+            eprints(usage())
+            exit(2)
+end main
