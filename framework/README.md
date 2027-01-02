@@ -8,7 +8,7 @@ dependencies {
 }
 ```
 
-Naming this one reaches SDL3 through it, because imports are transitive. It needs **sysl 0.27.0**.
+Naming this one reaches SDL3 through it, because imports are transitive. It needs **sysl 0.28.2**.
 
 **If you are starting a project, you do not start here.** Run
 [`skitter init`](../cli), and write your program — the project it writes names this package for you.

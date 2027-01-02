@@ -27,7 +27,7 @@ package {
   repository = "github.com/sysl-lang/skitter"
 
   // The release this is built and tested on.
-  sysl = "0.27.0"
+  sysl = "0.28.2"
 }
 
 dependencies {

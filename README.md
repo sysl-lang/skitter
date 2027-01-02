@@ -26,7 +26,7 @@ dependencies {
 
 ## Building and testing
 
-The repository is one sysl workspace, and needs **sysl 0.27.0**:
+The repository is one sysl workspace, and needs **sysl 0.28.2**:
 
 ```
 sysl test .

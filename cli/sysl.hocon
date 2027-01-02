@@ -10,8 +10,8 @@ package {
 
   // `__VERSION__` arrived in 0.0.160, and `--version` reads it so this file is the one place the
   // version lives. `sysl.process` arrived in 0.0.78. `sysl.args.options` arrived in 0.20.0.
-  // 0.27.0 is the release this is built and tested on.
-  sysl = "0.27.0"
+  // 0.28.2 is the release this is built and tested on.
+  sysl = "0.28.2"
 }
 
 // Nothing. Everything this needs is in the standard library, which is worth saying out loud: the

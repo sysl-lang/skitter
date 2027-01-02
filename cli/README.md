@@ -96,7 +96,7 @@ this program's own environment is untouched.
 ## What it needs
 
 `git`, `curl` and `tar` for `init`; the Android SDK with the **NDK** and **CMake**, plus `sbt`, to
-build. And **sysl 0.27.0** to compile this program itself.
+build. And **sysl 0.28.2** to compile this program itself.
 
 ## Building it
 
